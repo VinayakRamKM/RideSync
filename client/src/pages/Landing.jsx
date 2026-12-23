@@ -83,27 +83,27 @@ export default function Landing() {
         </div>
         <ul>
           <li>
-            <span aria-hidden="true">⌖</span>
+            <span aria-hidden="true">📍</span>
             <strong>Live Location Tracking</strong>
             See every rider’s real-time location on the map.
           </li>
           <li>
-            <span aria-hidden="true">♟</span>
+            <span aria-hidden="true">👥</span>
             <strong>Group Status</strong>
             Know who’s riding, stopped, resting or needs help.
           </li>
           <li>
-            <span aria-hidden="true">♧</span>
+            <span aria-hidden="true">🔔</span>
             <strong>Separation Alerts</strong>
             Get notified when someone falls behind or gets separated.
           </li>
           <li>
-            <span aria-hidden="true">➤</span>
+            <span aria-hidden="true">🧭</span>
             <strong>Navigate to Rider</strong>
             Find and reach a separated member easily.
           </li>
           <li>
-            <span aria-hidden="true">⬟</span>
+            <span aria-hidden="true">⛽</span>
             <strong>Roadside Alerts</strong>
             Let the group know about fuel stops, punctures, or breakdowns.
           </li>
