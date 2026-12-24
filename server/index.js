@@ -60,6 +60,9 @@ const io = new Server(server, {
   cors: { origin: CLIENT_ORIGIN, methods: ["GET", "POST"] },
 });
 const separatedMembers = new Set();
+const networkLostMembers = new Set();
+const memberHeartbeats = new Map();
+const NETWORK_LOSS_TIMEOUT_MS = 30_000;
 
 function tokenFor(user) {
   return jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, {
@@ -134,6 +137,52 @@ function haversine(a, b) {
     Math.sin(dLat / 2) ** 2 +
     Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function memberKey(rideId, userId) {
+  return `${rideId}:${userId}`;
+}
+
+function networkLossAlert(member) {
+  const user = db.get().users.find((candidate) => candidate.id === member.userId);
+  const name = user?.name || "A rider";
+  return {
+    type: "out-of-range",
+    userId: member.userId,
+    name,
+    emoji: user?.emoji || "🏍️",
+    lat: member.lat,
+    lng: member.lng,
+    message: `${name} has gone out of range (no network updates for over 30 seconds)`,
+  };
+}
+
+function checkNetworkPresence() {
+  const now = Date.now();
+  for (const ride of db.get().rides) {
+    const members = db.get().members.filter((member) => member.rideId === ride.id);
+    if (ride.status !== "live") {
+      for (const member of members) {
+        networkLostMembers.delete(memberKey(ride.id, member.userId));
+      }
+      continue;
+    }
+
+    for (const member of members) {
+      const key = memberKey(ride.id, member.userId);
+      const lastSeen = memberHeartbeats.get(key);
+      if (lastSeen == null) continue;
+
+      if (now - lastSeen > NETWORK_LOSS_TIMEOUT_MS) {
+        if (!networkLostMembers.has(key)) {
+          networkLostMembers.add(key);
+          io.to(`ride:${ride.id}`).emit("ride:alert", networkLossAlert(member));
+        }
+      } else {
+        networkLostMembers.delete(key);
+      }
+    }
+  }
 }
 
 app.post("/api/auth/register", async (req, res) => {
@@ -600,11 +649,41 @@ io.on("connection", (socket) => {
       .get()
       .members.find((m) => m.rideId === rideId && m.userId === socket.user.id);
     if (!member) return;
-    socket.join(`ride:${rideId}`);
+    const room = `ride:${rideId}`;
+    const key = memberKey(rideId, socket.user.id);
+    const ride = db.get().rides.find((item) => item.id === rideId);
+    const previousHeartbeat = memberHeartbeats.get(key);
+    const wasNetworkLost = networkLostMembers.has(key);
+    socket.join(room);
+    if (
+      ride?.status === "live" &&
+      previousHeartbeat != null &&
+      Date.now() - previousHeartbeat > NETWORK_LOSS_TIMEOUT_MS
+    ) {
+      const alert = networkLossAlert(member);
+      if (wasNetworkLost) {
+        socket.emit("ride:alert", alert);
+      } else {
+        networkLostMembers.add(key);
+        io.to(room).emit("ride:alert", alert);
+      }
+    }
+    memberHeartbeats.set(key, Date.now());
     socket.emit(
       "ride:update",
-      rideBundle(db.get().rides.find((r) => r.id === rideId)),
+      rideBundle(ride),
     );
+  });
+
+  socket.on("ride:heartbeat", (payload) => {
+    const rideId = payload?.rideId;
+    const member = db
+      .get()
+      .members.find((m) => m.rideId === rideId && m.userId === socket.user.id);
+    if (!member) return;
+    const key = memberKey(rideId, socket.user.id);
+    memberHeartbeats.set(key, Date.now());
+    networkLostMembers.delete(key);
   });
 
   socket.on("ride:location", async (payload) => {
@@ -628,12 +707,15 @@ io.on("connection", (socket) => {
       console.error("Failed to persist ride location", error);
       return;
     }
+    const key = memberKey(rideId, socket.user.id);
+    memberHeartbeats.set(key, Date.now());
+    networkLostMembers.delete(key);
     const ride = db.get().rides.find((r) => r.id === rideId);
     const leader = db
       .get()
       .members.find((m) => m.rideId === rideId && m.userId === ride.leaderId);
     const dist = haversine({ lat, lng }, leader);
-    const separationKey = `${rideId}:${socket.user.id}`;
+    const separationKey = key;
     if (leader && socket.user.id !== ride.leaderId && dist > 2000) {
       if (!separatedMembers.has(separationKey)) {
         separatedMembers.add(separationKey);
@@ -670,6 +752,7 @@ app.get(/.*/, (req, res, next) => {
 
 db.initialize()
   .then(() => {
+    setInterval(checkNetworkPresence, 1_000);
     server.listen(PORT, () => {
       console.log(`RideSync API on http://localhost:${PORT}`);
     });

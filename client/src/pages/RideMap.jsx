@@ -30,6 +30,17 @@ function turnGuidance(step, distance) {
   return distance <= 20 ? `${instruction} now` : `${instruction} after ${formatKm(distance)}`;
 }
 
+function voiceRideStatus(command) {
+  const text = command.replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/\b(back on (the )?road|clear (fuel|puncture|breakdown)|continue riding)\b/.test(text)) {
+    return 'riding';
+  }
+  if (/\b(fuel|petrol|gas)\b/.test(text)) return 'fuel';
+  if (/\b(puncture|punctured|flat tyre|flat tire)\b/.test(text)) return 'puncture';
+  if (/\b(breakdown|broken down|broke down)\b/.test(text)) return 'breakdown';
+  return null;
+}
+
 function distanceMeters(a, b) {
   const toRadians = (degrees) => (degrees * Math.PI) / 180;
   const latitudeDelta = toRadians(b.lat - a.lat);
@@ -56,12 +67,18 @@ export default function RideMap() {
   const [inviteOpen, setInviteOpen] = useState(Boolean(location.state?.invite));
   const [alert, setAlert] = useState(null);
   const [error, setError] = useState('');
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceMessage, setVoiceMessage] = useState('');
   const [geolocationError, setGeolocationError] = useState('');
   const [followMe, setFollowMe] = useState(true);
   const [recenterRequest, setRecenterRequest] = useState(0);
   const [navTarget, setNavTarget] = useState(null);
   const [navRoute, setNavRoute] = useState(null);
   const socketRef = useRef(null);
+  const voiceListeningRef = useRef(false);
+  const voiceCommandRef = useRef(null);
+  const voiceCommandInFlightRef = useRef(false);
+  const awaitingVoiceCommandRef = useRef(false);
   const posRef = useRef(null);
   const directionsRouteRef = useRef(null);
   const stepIndexRef = useRef(0);
@@ -71,6 +88,23 @@ export default function RideMap() {
   const previousManeuverDistanceRef = useRef(null);
 
   const me = ride?.members.find((m) => m.userId === user.id);
+  const selectedMember = navTarget
+    ? ride?.members.find((member) => member.userId === navTarget.userId) || navTarget
+    : null;
+  const selectedMemberId = selectedMember?.userId;
+  const selectedMemberLat = selectedMember?.lat;
+  const selectedMemberLng = selectedMember?.lng;
+  const selectedMemberPositionRef = useRef(null);
+  useEffect(() => {
+    selectedMemberPositionRef.current = selectedMemberId
+      ? {
+          position:
+            selectedMemberLat != null && selectedMemberLng != null
+              ? { lat: selectedMemberLat, lng: selectedMemberLng }
+              : null,
+        }
+      : null;
+  }, [selectedMemberId, selectedMemberLat, selectedMemberLng]);
   const rideId = ride?.id;
   const locationError = !ride
     ? ''
@@ -125,19 +159,30 @@ export default function RideMap() {
   useEffect(() => {
     const socket = io(API_BASE_URL || undefined, { auth: { token: getToken() } });
     socketRef.current = socket;
-    socket.emit('ride:join', id);
+    const joinRide = () => {
+      socket.emit('ride:join', id);
+      socket.emit('ride:heartbeat', { rideId: id });
+    };
+    socket.on('connect', joinRide);
+    const heartbeatInterval = window.setInterval(() => {
+      if (socket.connected) socket.emit('ride:heartbeat', { rideId: id });
+    }, 10_000);
     socket.on('ride:update', setRide);
     socket.on('ride:locations', (payload) => {
       setRide((prev) => (prev ? { ...prev, members: payload.members } : prev));
     });
     socket.on('ride:alert', (payload) => {
-      if (payload.userId !== user.id) {
+      if (payload.userId !== user.id || payload.type === 'out-of-range') {
         setAlert((current) =>
           current?.type === 'stop' && payload.type === 'separated' ? current : payload
         );
       }
     });
-    return () => socket.disconnect();
+    return () => {
+      window.clearInterval(heartbeatInterval);
+      socket.off('connect', joinRide);
+      socket.disconnect();
+    };
   }, [id, user.id]);
 
   const emitLocation = useCallback(
@@ -159,26 +204,24 @@ export default function RideMap() {
         emitLocation(latitude, longitude, heading || 0, speed || 0);
         const activeRoute = directionsRouteRef.current;
         const currentPosition = { lat: latitude, lng: longitude };
+        const progressPosition = selectedMemberPositionRef.current
+          ? selectedMemberPositionRef.current.position
+          : currentPosition;
         const activeIndex = stepIndexRef.current;
         const currentSegment = activeRoute?.steps?.[activeIndex];
         const nextStep = activeRoute?.steps?.[activeIndex + 1];
-        if (
-          ride.status === 'live' &&
-          (ride.leaderId === user.id || navTarget?.userId) &&
-          currentSegment &&
-          nextStep
-        ) {
+        if (ride.status === 'live' && progressPosition && currentSegment && nextStep) {
           if (lastProgressPositionRef.current) {
-            const movement = distanceMeters(lastProgressPositionRef.current, currentPosition);
+            const movement = distanceMeters(lastProgressPositionRef.current, progressPosition);
             const movementThreshold = Math.max(3, Math.min(10, (pos.coords.accuracy || 0) * 0.1));
             if (movement > movementThreshold) distanceTravelledRef.current += movement;
           }
-          lastProgressPositionRef.current = currentPosition;
+          lastProgressPositionRef.current = progressPosition;
           const remaining = Math.max(0, currentSegment.distance - distanceTravelledRef.current);
           setDistanceToManeuver(remaining);
 
           if (nextStep.location) {
-            const distanceToTurn = distanceMeters(currentPosition, nextStep.location);
+            const distanceToTurn = distanceMeters(progressPosition, nextStep.location);
             const previousDistance = previousManeuverDistanceRef.current;
             const threshold = Math.max(25, Math.min(60, pos.coords.accuracy || 0));
             const minimumTravel = Math.min(20, (currentSegment.distance || 0) / 2);
@@ -201,7 +244,7 @@ export default function RideMap() {
             }
           }
         }
-        if (ride.status === 'live' && ride.leaderId === user.id && !routeRequested) {
+        if (ride.status === 'live' && !routeRequested) {
           routeRequested = true;
           progressOriginRef.current = currentPosition;
           setNavigationFocus(currentPosition);
@@ -243,7 +286,6 @@ export default function RideMap() {
     ride?.dest.lat,
     ride?.dest.lng,
     user.id,
-    navTarget?.userId,
     emitLocation,
     loadRoute,
   ]);
@@ -258,14 +300,130 @@ export default function RideMap() {
     setRide(updated);
   }
 
+  useEffect(() => {
+    voiceCommandRef.current = async (status) => {
+      if (voiceCommandInFlightRef.current) return;
+      const statusLabel = {
+        fuel: 'Fuel stop',
+        puncture: 'Puncture',
+        breakdown: 'Breakdown',
+        riding: 'Back on road',
+      }[status];
+      if (me?.status === status) {
+        setVoiceMessage(`You're already marked as ${statusLabel.toLowerCase()}.`);
+        return;
+      }
+
+      voiceCommandInFlightRef.current = true;
+      try {
+        const updated = await api(`/api/rides/${id}/member-status`, {
+          method: 'POST',
+          body: { status },
+        });
+        setRide(updated);
+        setVoiceMessage(`Your status is now ${statusLabel.toLowerCase()}; the group has been updated.`);
+      } catch (err) {
+        setVoiceMessage(`Could not update your ride status: ${err.message}`);
+      } finally {
+        voiceCommandInFlightRef.current = false;
+      }
+    };
+  }, [id, me?.status]);
+
+  useEffect(() => {
+    voiceListeningRef.current = voiceListening;
+  }, [voiceListening]);
+
+  useEffect(() => {
+    if (!voiceListening) return undefined;
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) return undefined;
+
+    const recognition = new SpeechRecognition();
+    let restartTimer;
+    recognition.lang = 'en-US';
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    recognition.onstart = () =>
+      setVoiceMessage('Listening. Say “Hello RideSync” followed by fuel stop, puncture, breakdown, or back on road.');
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .slice(event.resultIndex)
+        .filter((result) => result.isFinal)
+        .map((result) => result[0].transcript)
+        .join(' ')
+        .toLowerCase();
+      const wakeWord = /\bhello\s+ride\s*sync\b/;
+      const wakeWordMatch = transcript.match(wakeWord);
+      if (!wakeWordMatch && !awaitingVoiceCommandRef.current) return;
+
+      const command = wakeWordMatch
+        ? transcript.slice(wakeWordMatch.index + wakeWordMatch[0].length)
+        : transcript;
+      const status = voiceRideStatus(command);
+      if (status) {
+        awaitingVoiceCommandRef.current = false;
+        voiceCommandRef.current?.(status);
+      } else {
+        awaitingVoiceCommandRef.current = true;
+        setVoiceMessage('Try fuel stop, puncture, breakdown, or back on road.');
+      }
+    };
+    recognition.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        voiceListeningRef.current = false;
+        setVoiceListening(false);
+        setVoiceMessage('Microphone access was denied. Allow it in your browser settings to use voice commands.');
+      } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
+        setVoiceMessage(`Voice recognition failed: ${event.error}.`);
+      }
+    };
+    recognition.onend = () => {
+      if (voiceListeningRef.current) {
+        restartTimer = window.setTimeout(() => {
+          try {
+            recognition.start();
+          } catch (err) {
+            voiceListeningRef.current = false;
+            setVoiceListening(false);
+            setVoiceMessage(`Could not restart voice recognition: ${err.message}`);
+          }
+        }, 300);
+      }
+    };
+    try {
+      recognition.start();
+    } catch (err) {
+      voiceListeningRef.current = false;
+      setVoiceListening(false);
+      setVoiceMessage(`Could not start voice recognition: ${err.message}`);
+    }
+
+    return () => {
+      window.clearTimeout(restartTimer);
+      voiceListeningRef.current = false;
+      awaitingVoiceCommandRef.current = false;
+      recognition.stop();
+    };
+  }, [voiceListening]);
+
   async function navigateTo(member) {
-    const from = posRef.current || me || ride.start;
-    const to = { lat: member.lat, lng: member.lng };
-    const r = await loadRoute(from, to);
-    progressOriginRef.current = from;
-    setNavTarget(member);
-    setNavRoute(r);
-    setFollowMe(false);
+    if (member.lat == null || member.lng == null) {
+      setError(`Location for ${member.name} is not available yet.`);
+      return;
+    }
+
+    setError('');
+    try {
+      const from = { lat: member.lat, lng: member.lng };
+      const r = await loadRoute(from, ride.dest);
+      progressOriginRef.current = from;
+      setNavTarget(member);
+      setNavRoute(r);
+      setFollowMe(false);
+    } catch (err) {
+      setError(err.message);
+    }
   }
 
   const remaining = route
@@ -295,7 +453,7 @@ export default function RideMap() {
               <strong>{directionsRoute?.steps?.length ? directionText : 'Getting directions…'}</strong>
               <span>
                 {navTarget
-                  ? `${formatKm(navRoute?.distance)} · ${formatEta(navRoute?.duration)}`
+                  ? `For ${selectedMember?.name} · ${formatKm(navRoute?.distance)} · ${formatEta(navRoute?.duration)}`
                   : `${formatKm(remaining?.distance ?? route?.distance)} · ${formatEta(remaining?.duration ?? route?.duration)}`}
               </span>
             </div>
@@ -304,7 +462,7 @@ export default function RideMap() {
           <div>
             <strong>
               {navTarget
-                ? `${formatKm(navRoute?.distance)} · Navigate to ${navTarget.name}`
+                ? `Route for ${selectedMember?.name} → ${ride.destName}`
                 : currentStep
                   ? turnText(currentStep)
                   : `${ride.startName} → ${ride.destName}`}
@@ -325,7 +483,7 @@ export default function RideMap() {
         ride={ride}
         members={ride.members}
         meId={user.id}
-        route={route}
+        route={navTarget ? null : route}
         followId={followMe ? user.id : navTarget?.userId}
         navigationFocus={navigationFocus}
         recenterRequest={recenterRequest}
@@ -349,7 +507,7 @@ export default function RideMap() {
           <p>
             {alert.emoji} {alert.message}
           </p>
-          {alert.userId && (
+          {alert.userId && alert.userId !== user.id && (
             <button
               className="btn btn-primary"
               onClick={async () => {
@@ -435,6 +593,26 @@ export default function RideMap() {
           </button>
           <button
             className="btn btn-ghost"
+            aria-pressed={voiceListening}
+            onClick={() => {
+              const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+              if (!voiceListening && !SpeechRecognition) {
+                setVoiceMessage('Voice recognition is not supported in this browser. Try Chrome or Edge.');
+                return;
+              }
+              if (voiceListening) {
+                voiceListeningRef.current = false;
+                setVoiceListening(false);
+                setVoiceMessage('Voice assistant stopped.');
+              } else {
+                setVoiceListening(true);
+              }
+            }}
+          >
+            {voiceListening ? 'Stop voice assistant' : 'Start voice assistant'}
+          </button>
+          <button
+            className="btn btn-ghost"
             aria-pressed={me?.status === 'puncture'}
             onClick={() => changeMine(me?.status === 'puncture' ? 'riding' : 'puncture')}
           >
@@ -451,12 +629,20 @@ export default function RideMap() {
             className="btn btn-ghost"
             onClick={() => {
               setFollowMe(true);
+              progressOriginRef.current = posRef.current || me || ride.start;
+              setNavTarget(null);
+              setNavRoute(null);
               setRecenterRequest((request) => request + 1);
             }}
           >
             Recenter on me
           </button>
         </div>
+        {voiceMessage && (
+          <p className="voice-status" role="status" aria-live="polite">
+            {voiceMessage}
+          </p>
+        )}
       </aside>
 
       {inviteOpen && <InviteModal ride={ride} onClose={() => setInviteOpen(false)} />}

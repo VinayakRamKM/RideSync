@@ -181,6 +181,7 @@ button, input, textarea { font: inherit; }
 .rider-list small.puncture, .rider-list small.breakdown { color: var(--danger); }
 .sheet-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .sheet-actions .btn { width: auto; margin: 0; }
+.voice-status { margin: 10px 0 0; color: #53657b; font-size: 13px; }
 
 .float-alert {
   position: absolute; left: 50%; top: 72px; transform: translateX(-50%);
@@ -459,6 +460,7 @@ html[data-theme="dark"] .step-card > p,
 html[data-theme="dark"] .features p,
 html[data-theme="dark"] .features li,
 html[data-theme="dark"] .muted,
+html[data-theme="dark"] .voice-status,
 html[data-theme="dark"] .empty-state p,
 html[data-theme="dark"] .invite-results small {
   color: #a9b8cb;
