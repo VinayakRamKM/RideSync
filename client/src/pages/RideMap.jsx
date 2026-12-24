@@ -91,20 +91,6 @@ export default function RideMap() {
   const selectedMember = navTarget
     ? ride?.members.find((member) => member.userId === navTarget.userId) || navTarget
     : null;
-  const selectedMemberId = selectedMember?.userId;
-  const selectedMemberLat = selectedMember?.lat;
-  const selectedMemberLng = selectedMember?.lng;
-  const selectedMemberPositionRef = useRef(null);
-  useEffect(() => {
-    selectedMemberPositionRef.current = selectedMemberId
-      ? {
-          position:
-            selectedMemberLat != null && selectedMemberLng != null
-              ? { lat: selectedMemberLat, lng: selectedMemberLng }
-              : null,
-        }
-      : null;
-  }, [selectedMemberId, selectedMemberLat, selectedMemberLng]);
   const rideId = ride?.id;
   const locationError = !ride
     ? ''
@@ -204,24 +190,21 @@ export default function RideMap() {
         emitLocation(latitude, longitude, heading || 0, speed || 0);
         const activeRoute = directionsRouteRef.current;
         const currentPosition = { lat: latitude, lng: longitude };
-        const progressPosition = selectedMemberPositionRef.current
-          ? selectedMemberPositionRef.current.position
-          : currentPosition;
         const activeIndex = stepIndexRef.current;
         const currentSegment = activeRoute?.steps?.[activeIndex];
         const nextStep = activeRoute?.steps?.[activeIndex + 1];
-        if (ride.status === 'live' && progressPosition && currentSegment && nextStep) {
+        if (ride.status === 'live' && currentSegment && nextStep) {
           if (lastProgressPositionRef.current) {
-            const movement = distanceMeters(lastProgressPositionRef.current, progressPosition);
+            const movement = distanceMeters(lastProgressPositionRef.current, currentPosition);
             const movementThreshold = Math.max(3, Math.min(10, (pos.coords.accuracy || 0) * 0.1));
             if (movement > movementThreshold) distanceTravelledRef.current += movement;
           }
-          lastProgressPositionRef.current = progressPosition;
+          lastProgressPositionRef.current = currentPosition;
           const remaining = Math.max(0, currentSegment.distance - distanceTravelledRef.current);
           setDistanceToManeuver(remaining);
 
           if (nextStep.location) {
-            const distanceToTurn = distanceMeters(progressPosition, nextStep.location);
+            const distanceToTurn = distanceMeters(currentPosition, nextStep.location);
             const previousDistance = previousManeuverDistanceRef.current;
             const threshold = Math.max(25, Math.min(60, pos.coords.accuracy || 0));
             const minimumTravel = Math.min(20, (currentSegment.distance || 0) / 2);
@@ -415,15 +398,29 @@ export default function RideMap() {
 
     setError('');
     try {
-      const from = { lat: member.lat, lng: member.lng };
-      const r = await loadRoute(from, ride.dest);
+      const from = posRef.current || me || ride.start;
+      const to = { lat: member.lat, lng: member.lng };
+      const r = await loadRoute(from, to);
       progressOriginRef.current = from;
       setNavTarget(member);
       setNavRoute(r);
-      setFollowMe(false);
+      setFollowMe(true);
     } catch (err) {
       setError(err.message);
     }
+  }
+
+  function toggleNavigationTo(member) {
+    if (navTarget?.userId !== member.userId) {
+      navigateTo(member);
+      return;
+    }
+
+    progressOriginRef.current = posRef.current || me || ride.start;
+    setNavTarget(null);
+    setNavRoute(null);
+    setFollowMe(true);
+    setError('');
   }
 
   const remaining = route
@@ -453,7 +450,7 @@ export default function RideMap() {
               <strong>{directionsRoute?.steps?.length ? directionText : 'Getting directions…'}</strong>
               <span>
                 {navTarget
-                  ? `For ${selectedMember?.name} · ${formatKm(navRoute?.distance)} · ${formatEta(navRoute?.duration)}`
+                  ? `To ${selectedMember?.name} · ${formatKm(navRoute?.distance)} · ${formatEta(navRoute?.duration)}`
                   : `${formatKm(remaining?.distance ?? route?.distance)} · ${formatEta(remaining?.duration ?? route?.duration)}`}
               </span>
             </div>
@@ -462,14 +459,14 @@ export default function RideMap() {
           <div>
             <strong>
               {navTarget
-                ? `Route for ${selectedMember?.name} → ${ride.destName}`
+                ? `Navigate to ${selectedMember?.name}`
                 : currentStep
                   ? turnText(currentStep)
                   : `${ride.startName} → ${ride.destName}`}
             </strong>
             <span>
               {navTarget
-                ? formatEta(navRoute?.duration)
+                ? `${formatKm(navRoute?.distance)} · ${formatEta(navRoute?.duration)}`
                 : `${formatKm(remaining?.distance ?? route?.distance)} · ${formatEta(remaining?.duration ?? route?.duration)}`}
             </span>
           </div>
@@ -551,8 +548,12 @@ export default function RideMap() {
                 <small className={m.status}>{m.status === 'fuel' ? 'Fuel Stop' : m.status}</small>
               </div>
               {m.userId !== user.id && (
-                <button className="linkish" onClick={() => navigateTo(m)}>
-                  Navigate
+                <button
+                  className="linkish"
+                  aria-pressed={navTarget?.userId === m.userId}
+                  onClick={() => toggleNavigationTo(m)}
+                >
+                  {navTarget?.userId === m.userId ? 'Un-navigate' : 'Navigate'}
                 </button>
               )}
             </li>
