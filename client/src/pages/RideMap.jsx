@@ -335,10 +335,17 @@ export default function RideMap() {
         .filter((result) => result.isFinal)
         .map((result) => result[0].transcript)
         .join(' ')
-        .toLowerCase();
-      const wakeWord = /\bhello\s+ride\s*sync\b/;
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!transcript) return;
+      const wakeWord = /\bhello\s+ride\s*(?:sync|sink)\b/;
       const wakeWordMatch = transcript.match(wakeWord);
-      if (!wakeWordMatch && !awaitingVoiceCommandRef.current) return;
+      if (!wakeWordMatch && !awaitingVoiceCommandRef.current) {
+        setVoiceMessage(`Heard “${transcript}”. Start with “Hello RideSync”.`);
+        return;
+      }
 
       const command = wakeWordMatch
         ? transcript.slice(wakeWordMatch.index + wakeWordMatch[0].length)
@@ -349,7 +356,11 @@ export default function RideMap() {
         voiceCommandRef.current?.(status);
       } else {
         awaitingVoiceCommandRef.current = true;
-        setVoiceMessage('Try fuel stop, puncture, breakdown, or back on road.');
+        setVoiceMessage(
+          wakeWordMatch
+            ? 'Wake phrase heard. Say fuel stop, puncture, breakdown, or back on road.'
+            : `Heard “${command}”. Try fuel stop, puncture, breakdown, or back on road.`
+        );
       }
     };
     recognition.onerror = (event) => {
